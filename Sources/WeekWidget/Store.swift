@@ -64,6 +64,7 @@ final class Store: ObservableObject {
 
     func addUsage(app: String, seconds: Double) {
         data.appUsage[Day.key(Date()), default: [:]][app, default: 0] += seconds
+        data.windowUsage[app, default: 0] += seconds
     }
 
     func category(_ app: String) -> AppCategory {
@@ -105,16 +106,41 @@ final class Store: ObservableObject {
 
     // MARK: Tasks
 
-    func addTask(_ title: String) {
+    func addTask(_ title: String, due: Date?) {
         let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
-        data.tasks.append(TaskItem(title: t, created: Day.key(Date())))
+        var item = TaskItem(title: t, created: Day.key(Date()), createdAt: Date())
+        item.due = due
+        // Created less than an hour before it's due: no point sending a reminder.
+        item.reminded = due.map { $0.addingTimeInterval(-3600) <= Date() }
+        data.tasks.append(item)
         scheduleSave()
     }
 
+    func setDue(_ id: UUID, _ date: Date, rescheduled: Bool = false) {
+        guard let i = data.tasks.firstIndex(where: { $0.id == id }) else { return }
+        data.tasks[i].due = date
+        data.tasks[i].reminded = date.addingTimeInterval(-3600) <= Date()
+        if rescheduled { data.tasks[i].reschedules = (data.tasks[i].reschedules ?? 0) + 1 }
+        scheduleSave()
+    }
+
+    func markReminded(_ id: UUID) {
+        guard let i = data.tasks.firstIndex(where: { $0.id == id }) else { return }
+        data.tasks[i].reminded = true
+        scheduleSave()
+    }
+
+    func task(_ id: UUID) -> TaskItem? { data.tasks.first { $0.id == id } }
+
+    /// Open tasks whose expected finish time has passed.
+    var overdueTasks: [TaskItem] { openTasks.filter { ($0.due ?? .distantFuture) <= Date() } }
+
     func toggleTask(_ id: UUID) {
         guard let i = data.tasks.firstIndex(where: { $0.id == id }) else { return }
-        data.tasks[i].completed = data.tasks[i].completed == nil ? Day.key(Date()) : nil
+        let finishing = data.tasks[i].completed == nil
+        data.tasks[i].completed = finishing ? Day.key(Date()) : nil
+        data.tasks[i].completedAt = finishing ? Date() : nil
         scheduleSave()
     }
 
@@ -127,7 +153,25 @@ final class Store: ObservableObject {
     var visibleTasks: [TaskItem] {
         let today = Day.key(Date())
         return data.tasks.filter { $0.completed == nil || $0.completed == today }
-            .sorted { ($0.completed != nil ? 1 : 0, $0.created) < ($1.completed != nil ? 1 : 0, $1.created) }
+            .sorted(by: Self.taskOrder)
+    }
+
+    /// Open tasks first, soonest deadline first (no deadline last), then finished ones.
+    static func taskOrder(_ a: TaskItem, _ b: TaskItem) -> Bool {
+        let ad = a.completed != nil, bd = b.completed != nil
+        if ad != bd { return !ad }
+        let ax = a.due ?? .distantFuture, bx = b.due ?? .distantFuture
+        if ax != bx { return ax < bx }
+        return (a.createdAt ?? .distantPast) < (b.createdAt ?? .distantPast)
+    }
+
+    /// Today's tasks: finished today, plus open tasks due by the end of today (overdue included).
+    var todayTasks: [TaskItem] {
+        let todayKey = Day.key(Date())
+        let endOfToday = Day.cal.date(byAdding: .day, value: 1, to: Day.cal.startOfDay(for: Date()))!
+        return data.tasks.filter {
+            $0.completed == todayKey || ($0.completed == nil && ($0.due ?? .distantFuture) < endOfToday)
+        }
     }
 
     func tasksDone(_ key: String) -> Int { data.tasks.filter { $0.completed == key }.count }
@@ -174,6 +218,49 @@ final class Store: ObservableObject {
         return rates.isEmpty ? nil : rates.reduce(0, +) / Double(rates.count)
     }
 
+    // MARK: Streaks and consistency
+
+    /// Consecutive days, ending today (or yesterday if today isn't done yet), where `hit` is true.
+    func streak(_ hit: (String) -> Bool) -> Int {
+        var d = Date()
+        if !hit(Day.key(d)) { d = Day.cal.date(byAdding: .day, value: -1, to: d)! }
+        var n = 0
+        while hit(Day.key(d)) {
+            n += 1
+            d = Day.cal.date(byAdding: .day, value: -1, to: d)!
+        }
+        return n
+    }
+
+    var journalWrittenToday: Bool { !journal(Day.key(Date())).isEmpty }
+    var journalStreak: Int { streak { !journal($0).isEmpty } }
+    var habitStreak: Int { streak { habitsDone($0) > 0 } }
+
+    /// First day the widget has any data for.
+    var trackingStart: Date {
+        let keys = Array(data.appUsage.keys) + Array(data.habitChecks.keys) + Array(data.journal.keys)
+        let today = Day.key(Date())
+        let first = keys.filter { $0 <= today }.min() ?? today
+        let f = DateFormatter()
+        f.calendar = Day.cal
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f.date(from: first) ?? Date()
+    }
+
+    /// Habit check-offs done out of all possible, over the last `days` days or since tracking began.
+    func habitConsistency(days: Int) -> (done: Int, possible: Int, days: Int) {
+        let today = Day.cal.startOfDay(for: Date())
+        let windowStart = Day.cal.date(byAdding: .day, value: -(days - 1), to: today)!
+        let start = max(windowStart, Day.cal.startOfDay(for: trackingStart))
+        let n = (Day.cal.dateComponents([.day], from: start, to: today).day ?? 0) + 1
+        var done = 0
+        for i in 0..<n {
+            done += habitsDone(Day.key(Day.cal.date(byAdding: .day, value: i, to: start)!))
+        }
+        return (done, n * data.habits.count, n)
+    }
+
     // MARK: Journal
 
     func journal(_ key: String) -> String { data.journal[key] ?? "" }
@@ -183,6 +270,32 @@ final class Store: ObservableObject {
         let t = text.replacingOccurrences(of: "\n", with: " ")
         data.journal[key] = t.isEmpty ? nil : String(t.prefix(200))
         scheduleSave()
+    }
+
+    // MARK: Check-ins
+
+    func setNextCheckIn(_ date: Date) {
+        data.nextCheckIn = date
+        scheduleSave()
+    }
+
+    func tasksCompleted(since: Date) -> [TaskItem] {
+        data.tasks.filter { ($0.completedAt ?? .distantPast) >= since }
+    }
+
+    func tasksAdded(since: Date) -> [TaskItem] {
+        data.tasks.filter { ($0.createdAt ?? .distantPast) >= since }
+    }
+
+    var openTasks: [TaskItem] { data.tasks.filter { $0.completed == nil }.sorted(by: Self.taskOrder) }
+
+    func recordCheckIn(_ r: CheckInRecord) {
+        data.checkIns.append(r)
+        if data.checkIns.count > 300 { data.checkIns.removeFirst(data.checkIns.count - 300) }
+        data.lastCheckIn = r.date
+        data.nextCheckIn = r.date.addingTimeInterval(TimeInterval(r.nextMinutes * 60))
+        data.windowUsage = [:]
+        saveNow()
     }
 
     // MARK: Day report

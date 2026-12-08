@@ -9,11 +9,59 @@ desktop behind your windows, like a native widget, and adds a menu bar icon.
 | **Habits** | Today's habit checklist, today's one-sentence journal, and a read-only month view (daily completion chart and a habit-by-day grid). |
 | **Journal** | Each day's sentence for the week, read-only, with that day's report underneath. |
 | **Screen** | Screen time per day (productive / neutral / distracting), focus and meeting totals, and top apps; click an app's label to re-categorise it. |
-| **Focus** | A 25 or 50 minute focus timer and focus minutes per day. |
+| **Focus** | A focus/break timer with your own lengths: Start, Pause/Resume, Stop, and Finish focus / Finish break to end the current block early. A break starts automatically after each focus block. Drag tasks onto it. Shows focus minutes per day. |
+| **⚙ Settings** | Test check-in (full panel and AI follow-up without changing your schedule), test the 2-minute reset, check in now, Claude key status and a connection test, open at login, data folder. |
 
 Habits and the journal can only be edited for **today**; past days are a record.
 The ring in the header shows the average share of habits done each day this week.
-Use the arrows to look at earlier weeks.
+Use the arrows to look at earlier weeks. The widget resizes to fit the open tab, keeping its top edge in place.
+
+## Deadlines and reminders
+
+Every new task needs an expected finish time (date, hour and minute). Click a
+task's deadline to change it; older tasks without one show **Set finish time…**.
+
+- **1 hour before** a task is due you get a reminder: a macOS notification, or a
+  small banner if notifications aren't allowed.
+- **When the deadline passes** and the task isn't done, the check-in panel
+  opens. Each past-due task must be marked done, or moved to a new finish time
+  with a reason. Claude takes into account how often a deadline has slipped.
+
+## Focus sessions pause check-ins
+
+On the Focus tab, drag tasks (or click **+**) onto the timer to focus on them.
+While a session is running, hourly and deadline check-ins wait until it ends,
+and reminders for the tasks on the timer are held back.
+
+## Check-ins
+
+Every hour a check-in panel covers the screen with your task list. If one
+comes due while your Mac is locked, it appears right after you unlock. It
+waits while a focus session is running.
+
+- **Done** stays disabled until you've updated at least one task since the last
+  check-in (added, finished or reopened, here or in the widget) **or** written
+  a reason why nothing changed, **and** rated how productive you've been
+  (Not very productive → Very productive).
+- Rating **Not productive** or **Not very productive** starts a **2-minute
+  reset**: every screen is blurred and a countdown runs. **Back to work**
+  unlocks when it reaches zero. Only test versions have a Skip button.
+- After you submit, Claude reads a summary of the last window (screen time by
+  category, top apps, tasks finished/added, open tasks, what you wrote, and what
+  you said last time). It picks the next check-in time and writes a short
+  follow-up:
+  - **30 min** if you're stalling or said you're "doing it now"
+  - **90 min** if you're on track and finishing tasks
+  - **60 min** otherwise
+- Without Claude credentials, or if the request fails, a simple built-in rule
+  makes the same choice.
+
+**Credentials** (checked in this order): a key saved via the menu bar icon →
+**Set Claude API Key…** (stored in the Keychain), the `ANTHROPIC_API_KEY`
+environment variable, or an `ant auth login` sign-in if the `ant` CLI is
+installed. The model is `claude-opus-5-5`.
+
+The menu bar icon also shows the next check-in time and has **Check In Now**.
 
 ## Build and install
 

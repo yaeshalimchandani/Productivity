@@ -20,6 +20,23 @@ struct TaskItem: Codable, Identifiable, Hashable {
     var title: String
     var created: String          // day key
     var completed: String? = nil // day key when checked off
+    var createdAt: Date? = nil
+    var completedAt: Date? = nil
+    var due: Date? = nil          // expected finish time
+    var reminded: Bool? = nil     // 1-hour reminder already sent
+    var reschedules: Int? = nil   // times the deadline was moved at a check-in
+}
+
+/// One answered check-in, kept so the AI can follow up on what you said last time.
+struct CheckInRecord: Codable, Hashable {
+    var date: Date
+    var note: String
+    var changes: Int
+    var nextMinutes: Int
+    var message: String
+    var source: String // "ai" or "rule"
+    /// How productive you said the window was, 1 (not very) to 5 (very).
+    var rating: Int? = nil
 }
 
 struct Habit: Codable, Identifiable, Hashable {
@@ -37,6 +54,10 @@ struct AppData: Codable {
     var habits: [Habit] = []
     var habitChecks: [String: [UUID]] = [:]          // day -> habit ids done
     var journal: [String: String] = [:]              // day -> one sentence
+    var nextCheckIn: Date? = nil
+    var lastCheckIn: Date? = nil
+    var windowUsage: [String: Double] = [:]          // app -> seconds since last check-in
+    var checkIns: [CheckInRecord] = []
 }
 
 extension AppData {
@@ -52,6 +73,10 @@ extension AppData {
         habits = try c.decodeIfPresent([Habit].self, forKey: .habits) ?? []
         habitChecks = try c.decodeIfPresent([String: [UUID]].self, forKey: .habitChecks) ?? [:]
         journal = try c.decodeIfPresent([String: String].self, forKey: .journal) ?? [:]
+        nextCheckIn = try c.decodeIfPresent(Date.self, forKey: .nextCheckIn)
+        lastCheckIn = try c.decodeIfPresent(Date.self, forKey: .lastCheckIn)
+        windowUsage = try c.decodeIfPresent([String: Double].self, forKey: .windowUsage) ?? [:]
+        checkIns = try c.decodeIfPresent([CheckInRecord].self, forKey: .checkIns) ?? []
     }
 }
 
@@ -110,6 +135,22 @@ enum Fmt {
         return "\(m)m"
     }
     static func minutes(_ m: Int) -> String { duration(Double(m * 60)) }
+
+    /// "Today 3:00 PM", "Tomorrow 9:30 AM", "Thu Dec 10, 5:00 PM"
+    static func due(_ d: Date) -> String {
+        let time = d.formatted(date: .omitted, time: .shortened)
+        if Day.cal.isDateInToday(d) { return "Today \(time)" }
+        if Day.cal.isDateInTomorrow(d) { return "Tomorrow \(time)" }
+        if Day.cal.isDateInYesterday(d) { return "Yesterday \(time)" }
+        return "\(d.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day())), \(time)"
+    }
+
+    /// A sensible starting deadline: two hours out, rounded up to the next quarter hour.
+    static func defaultDue(from now: Date = Date()) -> Date {
+        let t = now.addingTimeInterval(2 * 3600)
+        let q: TimeInterval = 15 * 60
+        return Date(timeIntervalSinceReferenceDate: (t.timeIntervalSinceReferenceDate / q).rounded(.up) * q)
+    }
 }
 
 /// Starting guesses for app categories. Anything can be re-categorised from the widget.

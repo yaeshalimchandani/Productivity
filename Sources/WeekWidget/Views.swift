@@ -1,20 +1,46 @@
 import Charts
+import ServiceManagement
 import SwiftUI
 
 enum Tab: String, CaseIterable, Identifiable {
     case home = "Home", habits = "Habits", journal = "Journal", screen = "Screen", focus = "Focus"
+    case settings = "Settings"
     var id: String { rawValue }
+}
+
+private struct ContentHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+private struct TotalHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
 
 struct RootView: View {
     @EnvironmentObject var store: Store
     @AppStorage("tab") private var tab: Tab = .home
+    @State private var contentHeight: CGFloat = 200
+    /// Called with the height the widget needs, so the window can fit the open tab.
+    var onHeightChange: (CGFloat) -> Void = { _ in }
+
+    /// Tallest the tab area gets before it scrolls: fits the screen with room to spare.
+    private var maxContentHeight: CGFloat {
+        min(680, (NSScreen.main?.visibleFrame.height ?? 800) - 220)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HeaderView()
             Picker("", selection: $tab) {
-                ForEach(Tab.allCases) { Text($0.rawValue).tag($0) }
+                ForEach(Tab.allCases) { t in
+                    if t == .settings {
+                        Image(systemName: "gearshape").tag(t).help("Settings")
+                    } else {
+                        Text(t.rawValue).tag(t)
+                    }
+                }
             }
             .pickerStyle(.segmented)
             .labelsHidden()
@@ -22,10 +48,26 @@ struct RootView: View {
             ScrollView(showsIndicators: false) {
                 Self.content(tab)
                     .frame(maxWidth: .infinity, alignment: .topLeading)
+                    .background(GeometryReader { g in
+                        Color.clear.preference(key: ContentHeightKey.self, value: g.size.height)
+                    })
             }
+            .frame(height: min(contentHeight, maxContentHeight))
+            .scrollDisabled(contentHeight <= maxContentHeight)
         }
         .padding(16)
-        .frame(width: 380, height: 600, alignment: .top)
+        .frame(width: 380)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(GeometryReader { g in
+            Color.clear.preference(key: TotalHeightKey.self, value: g.size.height)
+        })
+        .frame(maxHeight: .infinity, alignment: .top)
+        .onPreferenceChange(ContentHeightKey.self) { h in
+            if h > 0 { contentHeight = h }
+        }
+        .onPreferenceChange(TotalHeightKey.self) { h in
+            if h > 0 { onHeightChange(h) }
+        }
     }
 
     @ViewBuilder static func content(_ tab: Tab) -> some View {
@@ -35,6 +77,7 @@ struct RootView: View {
         case .journal: JournalTab()
         case .screen: ScreenTab()
         case .focus: FocusTab()
+        case .settings: SettingsTab()
         }
     }
 }
@@ -46,30 +89,62 @@ struct HeaderView: View {
 
     var body: some View {
         let days = store.weekDays
-        let rate = store.habitRate(days: days) ?? 0
-        let tasks = days.map { store.tasksDone(Day.key($0)) }.reduce(0, +)
+        let today = store.todayTasks
+        let done = today.filter { $0.completed != nil }.count
 
         HStack(spacing: 12) {
-            ScoreRing(value: rate)
+            TaskPie(done: done, total: today.count)
                 .frame(width: 56, height: 56)
-                .help("Average share of your habits done each day this week")
+                .help("Today's tasks: finished today, plus open tasks due today or overdue")
             VStack(alignment: .leading, spacing: 2) {
                 Text(store.weekOffset == 0 ? "THIS WEEK" : "WEEK")
                     .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
                 Text(Day.rangeLabel(days)).font(.headline)
-                Text("\(Int((rate * 100).rounded()))% of habits done · \(tasks) task\(tasks == 1 ? "" : "s") finished")
+                Text(today.isEmpty ? "No tasks due today" : "\(done) of \(today.count) tasks done today")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Spacer()
-            HStack(spacing: 0) {
-                Button { store.weekOffset -= 1 } label: { Image(systemName: "chevron.left") }
-                if store.weekOffset != 0 {
-                    Button("Now") { store.weekOffset = 0 }.font(.caption)
+            Spacer(minLength: 4)
+            VStack(alignment: .trailing, spacing: 8) {
+                HStack(spacing: 6) {
+                    StreakBadge(symbol: "book.closed", days: store.journalStreak, today: store.journalWrittenToday,
+                                help: "Journal streak: days in a row with a sentence written")
+                    StreakBadge(symbol: "flame", days: store.habitStreak,
+                                today: store.habitsDone(Day.key(Date())) > 0,
+                                help: "Habit streak: days in a row with at least one habit checked off")
                 }
-                Button { store.weekOffset += 1 } label: { Image(systemName: "chevron.right") }
-                    .disabled(store.weekOffset >= 0)
+                HStack(spacing: 0) {
+                    Button { store.weekOffset -= 1 } label: { Image(systemName: "chevron.left") }
+                    if store.weekOffset != 0 {
+                        Button("Now") { store.weekOffset = 0 }.font(.caption)
+                    }
+                    Button { store.weekOffset += 1 } label: { Image(systemName: "chevron.right") }
+                        .disabled(store.weekOffset >= 0)
+                }
+                .buttonStyle(.borderless)
             }
-            .buttonStyle(.borderless)
+        }
+    }
+}
+
+/// Pie of today's tasks: done vs. still open.
+struct TaskPie: View {
+    let done: Int
+    let total: Int
+
+    var body: some View {
+        let slices: [(String, Double, Color)] = total == 0
+            ? [("None", 1, Color.primary.opacity(0.1))]
+            : [("Done", Double(done), Color.accentColor), ("Open", Double(total - done), Color.primary.opacity(0.12))]
+        ZStack {
+            Chart(slices, id: \.0) { s in
+                SectorMark(angle: .value("Tasks", s.1), innerRadius: .ratio(0.62), angularInset: 1.5)
+                    .foregroundStyle(s.2)
+                    .cornerRadius(2)
+            }
+            .chartLegend(.hidden)
+            Text(total == 0 ? "–" : "\(done)/\(total)")
+                .font(.system(.callout, design: .rounded).weight(.bold))
+                .monospacedDigit()
         }
     }
 }
@@ -118,73 +193,160 @@ struct SectionTitle: View {
 
 struct HomeTab: View {
     @EnvironmentObject var store: Store
-    @State private var newTask = ""
+    @AppStorage("homeChart") private var chart: HomeChart = .habits
+
+    enum HomeChart: String, CaseIterable, Identifiable {
+        case habits = "Habits", focus = "Focus"
+        var id: String { rawValue }
+    }
 
     private struct Point: Identifiable {
         let id = UUID()
         let day: String
-        let pct: Double
+        let value: Double
     }
 
     var body: some View {
         let days = store.weekDays
         let labels = days.map { Day.weekdayFmt.string(from: $0) }
-        let points = days.filter { !Day.isFuture($0) }.map {
-            Point(day: Day.weekdayFmt.string(from: $0), pct: (store.habitRate(Day.key($0)) ?? 0) * 100)
+        let past = days.filter { !Day.isFuture($0) }
+        let points: [Point] = past.map { d in
+            let key = Day.key(d)
+            let v = chart == .habits ? (store.habitRate(key) ?? 0) * 100 : Double(store.focusMinutes(key)) / 60
+            return Point(day: Day.weekdayFmt.string(from: d), value: v)
         }
+        let color: Color = chart == .habits ? .green : .accentColor
+        let maxFocus = max(1, (points.map(\.value).max() ?? 0).rounded(.up))
 
         VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 6) {
-                SectionTitle(text: "Habits done per day")
+                HStack {
+                    SectionTitle(text: chart == .habits ? "Habits done per day" : "Focus hours per day")
+                    Spacer()
+                    Picker("", selection: $chart) {
+                        ForEach(HomeChart.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize()
+                    .controlSize(.small)
+                }
                 Chart(points) { p in
-                    AreaMark(x: .value("Day", p.day), y: .value("Done", p.pct))
-                        .foregroundStyle(Color.green.opacity(0.12).gradient)
+                    AreaMark(x: .value("Day", p.day), y: .value("Value", p.value))
+                        .foregroundStyle(color.opacity(0.12).gradient)
                         .interpolationMethod(.monotone)
-                    LineMark(x: .value("Day", p.day), y: .value("Done", p.pct))
-                        .foregroundStyle(Color.green)
+                    LineMark(x: .value("Day", p.day), y: .value("Value", p.value))
+                        .foregroundStyle(color)
                         .lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round))
                         .interpolationMethod(.monotone)
-                    PointMark(x: .value("Day", p.day), y: .value("Done", p.pct))
-                        .foregroundStyle(Color.green)
+                    PointMark(x: .value("Day", p.day), y: .value("Value", p.value))
+                        .foregroundStyle(color)
                         .symbolSize(30)
                 }
                 .chartXScale(domain: labels)
-                .chartYScale(domain: 0...100)
-                .chartYAxis { AxisMarks(position: .leading, values: [0, 50, 100]) { v in
-                    AxisGridLine()
-                    AxisValueLabel { if let n = v.as(Int.self) { Text("\(n)%") } }
-                } }
-                .frame(height: 160)
+                .chartYScale(domain: 0...(chart == .habits ? 100 : maxFocus))
+                .chartYAxis {
+                    if chart == .habits {
+                        AxisMarks(position: .leading, values: [0, 50, 100]) { v in
+                            AxisGridLine()
+                            AxisValueLabel { if let n = v.as(Int.self) { Text("\(n)%") } }
+                        }
+                    } else {
+                        AxisMarks(position: .leading, values: .automatic(desiredCount: 3)) { v in
+                            AxisGridLine()
+                            AxisValueLabel { if let h = v.as(Double.self) { Text(h == h.rounded() ? "\(Int(h))h" : String(format: "%.1fh", h)) } }
+                        }
+                    }
+                }
+                .frame(height: 150)
             }
 
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 8) {
                 SectionTitle(text: "Tasks")
-                TextField("Add a task and press Return", text: $newTask)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit { store.addTask(newTask); newTask = "" }
+                AddTaskRow()
                 if store.visibleTasks.isEmpty {
                     Text("No open tasks.").font(.caption).foregroundStyle(.secondary)
                 }
                 ForEach(store.visibleTasks) { task in
-                    HStack(spacing: 8) {
-                        Button { store.toggleTask(task.id) } label: {
-                            Image(systemName: task.completed == nil ? "circle" : "checkmark.circle.fill")
-                                .foregroundStyle(task.completed == nil ? Color.secondary : Color.green)
-                        }
-                        .buttonStyle(.plain)
-                        Text(task.title)
-                            .strikethrough(task.completed != nil)
-                            .foregroundStyle(task.completed == nil ? .primary : .secondary)
-                        Spacer()
-                        Button { store.deleteTask(task.id) } label: {
-                            Image(systemName: "xmark").font(.caption2).foregroundStyle(.tertiary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .font(.callout)
+                    TaskRow(task: task)
                 }
             }
         }
+    }
+}
+
+/// Days in a row with input, as a small pill. A streak stays alive until the end of today;
+/// the pill is dimmed while today's input is still missing.
+struct StreakBadge: View {
+    let symbol: String
+    let days: Int
+    let today: Bool
+    let help: String
+
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(systemName: today ? symbol + ".fill" : symbol)
+            Text("\(days)").monospacedDigit()
+        }
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(days > 0 ? (today ? Color.orange : Color.orange.opacity(0.6)) : Color.secondary)
+        .padding(.horizontal, 7).padding(.vertical, 3)
+        .background(Capsule().fill(.primary.opacity(0.08)))
+        .help(help + (today ? "" : ". Not done yet today."))
+    }
+}
+
+/// Average share of habits done per day this week (the ring that used to be in the header).
+struct WeekHabitsCard: View {
+    @EnvironmentObject var store: Store
+
+    var body: some View {
+        let rate = store.habitRate(days: store.weekDays) ?? 0
+        VStack(spacing: 6) {
+            ScoreRing(value: rate)
+                .frame(width: 64, height: 64)
+            Text(store.weekOffset == 0 ? "This week" : "That week").font(.subheadline.weight(.semibold))
+            Text("Avg. habits per day").font(.caption2).foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 10).fill(.primary.opacity(0.06)))
+        .help("Average share of your habits done each day this week")
+    }
+}
+
+/// Habit check-offs done vs. missed over the last 30 days (or since you started).
+struct ConsistencyCard: View {
+    @EnvironmentObject var store: Store
+
+    var body: some View {
+        let c = store.habitConsistency(days: 30)
+        let pct = c.possible > 0 ? Double(c.done) / Double(c.possible) : 0
+        let slices = [("Done", Double(c.done), Color.green), ("Missed", Double(max(0, c.possible - c.done)), Color.primary.opacity(0.12))]
+
+        VStack(spacing: 6) {
+            ZStack {
+                Chart(slices, id: \.0) { s in
+                    SectorMark(angle: .value("Count", c.possible > 0 ? s.1 : (s.0 == "Missed" ? 1 : 0)),
+                               innerRadius: .ratio(0.68), angularInset: 1.5)
+                        .foregroundStyle(s.2)
+                        .cornerRadius(3)
+                }
+                .chartLegend(.hidden)
+                Text("\(Int((pct * 100).rounded()))%")
+                    .font(.system(.callout, design: .rounded).weight(.bold))
+            }
+            .frame(width: 64, height: 64)
+            Text("Consistency").font(.subheadline.weight(.semibold))
+            Text("\(c.done) of \(c.possible) check-offs · \(c.days == 1 ? "today" : "\(c.days) days")")
+                .font(.caption2).foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 10).fill(.primary.opacity(0.06)))
+        .help("Share of habit check-offs done out of all possible, per habit per day, over the last 30 days")
     }
 }
 
@@ -235,6 +397,12 @@ struct HabitsTab: View {
                     .padding(8)
                     .background(RoundedRectangle(cornerRadius: 8).fill(.primary.opacity(0.06)))
             }
+
+            HStack(spacing: 10) {
+                WeekHabitsCard()
+                ConsistencyCard()
+            }
+            .fixedSize(horizontal: false, vertical: true)
 
             Divider()
 
@@ -462,43 +630,138 @@ struct ScreenTab: View {
 struct FocusTab: View {
     @EnvironmentObject var store: Store
     @EnvironmentObject var timer: FocusTimer
+    @State private var dropTargeted = false
 
     var body: some View {
         let days = store.weekDays
         let today = Day.key(Date())
+        let focused = timer.focusTaskIDs.compactMap(store.task)
+        let available = store.openTasks.filter { !timer.focusTaskIDs.contains($0.id) }
 
         VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 16) {
-                ZStack {
-                    Circle().stroke(.primary.opacity(0.1), lineWidth: 8)
-                    Circle().trim(from: 0, to: timer.progress)
-                        .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 8, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
-                    Text(timer.state == .idle ? "Ready" : clock(timer.remaining))
-                        .font(.system(.title3, design: .rounded).weight(.semibold)).monospacedDigit()
-                }
-                .frame(width: 92, height: 92)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    switch timer.state {
-                    case .idle:
-                        HStack {
-                            Button("25 min") { timer.start(minutes: 25) }
-                            Button("50 min") { timer.start(minutes: 50) }
-                        }
-                    case .running:
-                        HStack {
-                            Button("Pause") { timer.pause() }
-                            Button("Stop") { timer.stop() }
-                        }
-                    case .paused:
-                        HStack {
-                            Button("Resume") { timer.resume() }
-                            Button("Stop") { timer.stop() }
+            // The timer is a drop zone: drag tasks onto it to focus on them.
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .top, spacing: 16) {
+                    let ringColor: Color = timer.phase == .rest ? .green : .accentColor
+                    ZStack {
+                        Circle().stroke(.primary.opacity(0.1), lineWidth: 8)
+                        Circle().trim(from: 0, to: timer.progress)
+                            .stroke(ringColor, style: StrokeStyle(lineWidth: 8, lineCap: .round))
+                            .rotationEffect(.degrees(-90))
+                        VStack(spacing: 1) {
+                            if timer.state != .idle {
+                                Text(timer.phase == .rest ? "Break" : "Focus \(timer.blocksDone + 1)")
+                                    .font(.caption2.weight(.semibold)).foregroundStyle(ringColor)
+                            }
+                            Text(timer.state == .idle ? (timer.betweenBlocks ? "Break over" : "Ready") : clock(timer.remaining))
+                                .font(.system(timer.betweenBlocks ? .callout : .title3, design: .rounded).weight(.semibold))
+                                .monospacedDigit()
+                            if timer.state == .paused {
+                                Text("Paused").font(.caption2).foregroundStyle(.secondary)
+                            }
                         }
                     }
-                    Text("Today: \(Fmt.minutes(store.focusMinutes(today))) · \(store.focusSessions(today)) sessions")
+                    .frame(width: 88, height: 88)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        switch timer.state {
+                        case .idle:
+                            HStack {
+                                Button(timer.betweenBlocks ? "Start focus \(timer.blocksDone + 1)" : "Start") { timer.start() }
+                                if timer.betweenBlocks {
+                                    Button("End") { timer.stop() }
+                                }
+                            }
+                            MinutesField(label: "Focus", value: $timer.focusLength, range: 1...240)
+                            MinutesField(label: "Break", value: $timer.breakLength, range: 1...120)
+                        case .running, .paused:
+                            HStack(spacing: 6) {
+                                if timer.state == .running {
+                                    Button("Pause") { timer.pause() }
+                                } else {
+                                    Button("Resume") { timer.resume() }
+                                }
+                                Button("Stop") { timer.stop() }
+                            }
+                            Button(timer.phase == .focus ? "Finish focus" : "Finish break") { timer.skip() }
+                                .help(timer.phase == .focus ? "End this focus block now and start your break"
+                                                            : "End the break now and start the next focus block")
+                        }
+                        Text("Today: \(Fmt.minutes(store.focusMinutes(today))) · \(store.focusSessions(today)) block\(store.focusSessions(today) == 1 ? "" : "s")")
+                            .font(.caption).foregroundStyle(.secondary)
+                        if timer.state == .running {
+                            Label("Check-ins paused during this session", systemImage: "bell.slash")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .controlSize(.small)
+                }
+
+                if focused.isEmpty {
+                    Text("Drag tasks here to focus on them")
                         .font(.caption).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 34)
+                        .background(RoundedRectangle(cornerRadius: 8)
+                            .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [4])).foregroundStyle(.tertiary))
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            SectionTitle(text: "Focusing on")
+                            Spacer()
+                            Button("Clear") { timer.clearFocusTasks() }
+                                .buttonStyle(.borderless).font(.caption)
+                        }
+                        ForEach(focused) { task in
+                            HStack {
+                                TaskRow(task: task, showDelete: false)
+                                Button { timer.removeFocusTask(task.id) } label: {
+                                    Image(systemName: "minus.circle").foregroundStyle(.tertiary)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Take off the timer")
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(12)
+            .background(RoundedRectangle(cornerRadius: 12)
+                .fill(dropTargeted ? Color.accentColor.opacity(0.15) : Color.primary.opacity(0.05)))
+            .overlay(RoundedRectangle(cornerRadius: 12)
+                .stroke(dropTargeted ? Color.accentColor : .clear, lineWidth: 2))
+            .dropDestination(for: String.self) { items, _ in
+                let ids = items.compactMap(UUID.init(uuidString:))
+                ids.forEach(timer.addFocusTask)
+                return !ids.isEmpty
+            } isTargeted: { dropTargeted = $0 }
+
+            VStack(alignment: .leading, spacing: 6) {
+                SectionTitle(text: "Open tasks · drag onto the timer")
+                if available.isEmpty {
+                    Text(store.openTasks.isEmpty ? "No open tasks. Add some on the Home tab." : "Every open task is on the timer.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                ForEach(available) { task in
+                    HStack(spacing: 6) {
+                        Image(systemName: "line.3.horizontal").font(.caption).foregroundStyle(.tertiary)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(task.title).font(.callout)
+                            if task.due != nil { DueText(due: task.due) }
+                        }
+                        Spacer()
+                        Button { timer.addFocusTask(task.id) } label: {
+                            Image(systemName: "plus.circle").foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Add to the timer")
+                    }
+                    .padding(.vertical, 4).padding(.horizontal, 8)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(.primary.opacity(0.05)))
+                    .contentShape(Rectangle())
+                    .draggable(task.id.uuidString) {
+                        Text(task.title).padding(6)
+                            .background(RoundedRectangle(cornerRadius: 6).fill(.regularMaterial))
+                    }
                 }
             }
 
@@ -511,7 +774,7 @@ struct FocusTab: View {
                         .cornerRadius(3)
                 }
                 .chartXScale(domain: days.map { Day.weekdayFmt.string(from: $0) })
-                .frame(height: 110)
+                .frame(height: 90)
             }
         }
     }
@@ -519,5 +782,95 @@ struct FocusTab: View {
     private func clock(_ t: TimeInterval) -> String {
         let s = Int(t.rounded(.up))
         return String(format: "%d:%02d", s / 60, s % 60)
+    }
+}
+
+/// "Focus [25] min" with a typable number and a stepper.
+struct MinutesField: View {
+    let label: String
+    @Binding var value: Int
+    let range: ClosedRange<Int>
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Text(label).font(.caption).foregroundStyle(.secondary).frame(width: 36, alignment: .leading)
+            TextField("", value: Binding(get: { value }, set: { value = min(max($0, range.lowerBound), range.upperBound) }),
+                      format: .number)
+                .textFieldStyle(.roundedBorder)
+                .multilineTextAlignment(.trailing)
+                .frame(width: 44)
+            Stepper("", value: $value, in: range).labelsHidden()
+            Text("min").font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+// MARK: - Settings
+
+struct SettingsTab: View {
+    @EnvironmentObject var store: Store
+    @EnvironmentObject var checkIns: CheckInManager
+    @State private var connection: String?
+    @State private var testing = false
+    @State private var credential = CheckInAI.credentialDescription()
+    @State private var openAtLogin = SMAppService.mainApp.status == .enabled
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 8) {
+                SectionTitle(text: "Check-ins")
+                if let next = store.data.nextCheckIn {
+                    Text("Next check-in at \(CheckInManager.time(next))").font(.callout)
+                }
+                HStack {
+                    Button("Test check-in") { checkIns.show(test: true) }
+                    Button("Check in now") { checkIns.show() }
+                    Button("Test 2-min reset") { checkIns.showResetTest() }
+                }
+                Text("A test runs the full panel and AI follow-up but doesn't change your schedule, and has a Skip button. Task updates you make in it are kept. Rating a check-in \"Not productive\" or lower starts a 2-minute reset with the screen blurred.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                SectionTitle(text: "Claude")
+                Label(credential, systemImage: CheckInAI.hasCredential ? "checkmark.circle.fill" : "exclamationmark.circle")
+                    .font(.callout)
+                    .foregroundStyle(CheckInAI.hasCredential ? Color.primary : Color.orange)
+                HStack {
+                    Button("Set API key…") {
+                        APIKeyPrompt.run()
+                        credential = CheckInAI.credentialDescription()
+                        connection = nil
+                    }
+                    Button(testing ? "Testing…" : "Test connection") {
+                        testing = true
+                        connection = nil
+                        Task {
+                            connection = await CheckInAI().testConnection()
+                            testing = false
+                        }
+                    }
+                    .disabled(testing)
+                }
+                if let connection {
+                    Text(connection).font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                SectionTitle(text: "App")
+                Toggle("Open at login", isOn: $openAtLogin)
+                    .onChange(of: openAtLogin) { _, on in
+                        if on { try? SMAppService.mainApp.register() } else { try? SMAppService.mainApp.unregister() }
+                        openAtLogin = SMAppService.mainApp.status == .enabled
+                    }
+                Button("Show data folder") {
+                    store.saveNow()
+                    NSWorkspace.shared.activateFileViewerSelecting([store.folder.appendingPathComponent("data.json")])
+                }
+            }
+        }
     }
 }

@@ -128,30 +128,54 @@ final class CalendarService {
 @MainActor
 final class FocusTimer: ObservableObject {
     enum State { case idle, running, paused }
+    enum Phase { case focus, rest }
 
     @Published private(set) var state: State = .idle
+    @Published private(set) var phase: Phase = .focus
     @Published private(set) var remaining: TimeInterval = 0
     @Published private(set) var duration: TimeInterval = 0
+    /// Focus blocks finished in the current session (a session lasts until you press Stop or End).
+    @Published private(set) var blocksDone = 0
+    /// Tasks dragged onto the timer for this session.
+    @Published private(set) var focusTaskIDs: [UUID] = []
+
+    @Published var focusLength: Int {
+        didSet { UserDefaults.standard.set(focusLength, forKey: "focusLength") }
+    }
+    @Published var breakLength: Int {
+        didSet { UserDefaults.standard.set(breakLength, forKey: "breakLength") }
+    }
 
     private unowned let store: Store
     private var endDate: Date?
     private var ticker: Timer?
 
-    init(store: Store) { self.store = store }
-
-    var progress: Double { duration > 0 ? 1 - remaining / duration : 0 }
-
-    func start(minutes: Int) {
-        duration = TimeInterval(minutes * 60)
-        remaining = duration
-        endDate = Date().addingTimeInterval(duration)
-        state = .running
-        startTicker()
+    init(store: Store) {
+        self.store = store
+        let d = UserDefaults.standard
+        focusLength = d.integer(forKey: "focusLength") > 0 ? d.integer(forKey: "focusLength") : 25
+        breakLength = d.integer(forKey: "breakLength") > 0 ? d.integer(forKey: "breakLength") : 5
     }
 
+    var progress: Double { duration > 0 ? 1 - remaining / duration : 0 }
+    /// Between blocks of a session that's still going (after a break ends).
+    var betweenBlocks: Bool { state == .idle && blocksDone > 0 }
+
+    func addFocusTask(_ id: UUID) {
+        if !focusTaskIDs.contains(id) { focusTaskIDs.append(id) }
+    }
+
+    func removeFocusTask(_ id: UUID) { focusTaskIDs.removeAll { $0 == id } }
+    func clearFocusTasks() { focusTaskIDs = [] }
+
+    // MARK: Controls
+
+    /// Starts a focus block (the first of a session, or the next one after a break).
+    func start() { begin(.focus) }
+
     func pause() {
-        guard state == .running, let end = endDate else { return }
-        remaining = max(0, end.timeIntervalSinceNow)
+        guard state == .running else { return }
+        refreshRemaining()
         state = .paused
         ticker?.invalidate()
     }
@@ -163,12 +187,50 @@ final class FocusTimer: ObservableObject {
         startTicker()
     }
 
-    /// Stopping early still credits the whole minutes you focused, but not a full session.
+    /// Focus → break, or break → next focus block, without waiting for the clock.
+    func skip() {
+        guard state != .idle else { return }
+        refreshRemaining()
+        if phase == .focus {
+            finishFocusBlock()
+            begin(.rest)
+        } else {
+            begin(.focus)
+        }
+    }
+
+    /// Ends the session. Whole minutes of an unfinished focus block still count as focus time.
     func stop() {
-        if state == .running, let end = endDate { remaining = max(0, end.timeIntervalSinceNow) }
-        let minutes = Int((duration - remaining) / 60)
-        if minutes >= 1 { store.addFocus(minutes: minutes, completedSession: false) }
+        if state != .idle {
+            refreshRemaining()
+            if phase == .focus {
+                let minutes = Int((duration - remaining) / 60)
+                if minutes >= 1 { store.addFocus(minutes: minutes, completedSession: false) }
+            }
+        }
         reset()
+        blocksDone = 0
+    }
+
+    // MARK: Internals
+
+    private func begin(_ p: Phase) {
+        phase = p
+        duration = TimeInterval(max(1, p == .focus ? focusLength : breakLength) * 60)
+        remaining = duration
+        endDate = Date().addingTimeInterval(duration)
+        state = .running
+        startTicker()
+    }
+
+    private func refreshRemaining() {
+        if state == .running, let end = endDate { remaining = max(0, end.timeIntervalSinceNow) }
+    }
+
+    private func finishFocusBlock() {
+        let minutes = Int((duration - remaining) / 60)
+        if minutes >= 1 { store.addFocus(minutes: minutes, completedSession: true) }
+        blocksDone += 1
     }
 
     private func startTicker() {
@@ -183,10 +245,14 @@ final class FocusTimer: ObservableObject {
     private func tick() {
         guard let end = endDate else { return }
         remaining = max(0, end.timeIntervalSinceNow)
-        if remaining <= 0 {
-            store.addFocus(minutes: Int(duration / 60), completedSession: true)
+        guard remaining <= 0 else { return }
+        if phase == .focus {
             NSSound(named: "Glass")?.play()
-            reset()
+            finishFocusBlock()
+            begin(.rest)          // break starts on its own
+        } else {
+            NSSound(named: "Hero")?.play()
+            reset()               // wait for you to start the next block
         }
     }
 
@@ -195,6 +261,7 @@ final class FocusTimer: ObservableObject {
         ticker = nil
         endDate = nil
         state = .idle
+        phase = .focus
         remaining = 0
         duration = 0
     }

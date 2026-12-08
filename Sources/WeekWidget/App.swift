@@ -17,11 +17,13 @@ final class WidgetWindow: NSWindow {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let store = Store()
     lazy var tracker = ActivityTracker(store: store)
     lazy var calendar = CalendarService(store: store)
     lazy var focus = FocusTimer(store: store)
+    lazy var checkIns = CheckInManager(store: store, focus: focus)
+    lazy var reminders = Reminders(store: store, focus: focus)
 
     private var window: WidgetWindow!
     private var statusItem: NSStatusItem!
@@ -30,6 +32,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var floatItem: NSMenuItem!
     private var loginItem: NSMenuItem!
     private var showItem: NSMenuItem!
+    private var nextCheckInItem: NSMenuItem!
 
     private var floating: Bool {
         get { UserDefaults.standard.bool(forKey: "floating") }
@@ -40,6 +43,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         buildWindow()
         buildStatusItem()
         tracker.start()
+        checkIns.start()
+        reminders.start()
         Task { await calendar.start() }
 
         // First launch: start automatically at login so the widget is always there.
@@ -74,7 +79,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         fx.state = .active
         fx.maskImage = Self.roundedMask(radius: 22)
 
-        let root = RootView().environmentObject(store).environmentObject(focus)
+        let root = RootView(onHeightChange: { [weak self] h in
+            DispatchQueue.main.async { self?.fitHeight(h) }
+        })
+        .environmentObject(store).environmentObject(focus).environmentObject(checkIns)
         let host = NSHostingView(rootView: root)
         host.frame = fx.bounds
         host.autoresizingMask = [.width, .height]
@@ -85,6 +93,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.setFrameAutosaveName(frameName)
         window.setContentSize(size)
         window.orderFront(nil)
+    }
+
+    /// Resize to fit the open tab, keeping the top edge where it is.
+    private func fitHeight(_ height: CGFloat) {
+        let h = ceil(height)
+        guard let window, abs(window.frame.height - h) > 0.5 else { return }
+        var f = window.frame
+        let top = f.maxY
+        f.size.height = h
+        f.origin.y = top - h
+        window.setFrame(f, display: true)
     }
 
     private func placeDefault() {
@@ -116,6 +135,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.button?.image = NSImage(systemSymbolName: "chart.bar.xaxis", accessibilityDescription: "Week Widget")
 
         let menu = NSMenu()
+        menu.delegate = self
+        nextCheckInItem = menu.addItem(withTitle: "Next check-in", action: nil, keyEquivalent: "")
+        nextCheckInItem.isEnabled = false
+        menu.addItem(withTitle: "Check In Now", action: #selector(checkInNow), keyEquivalent: "")
+        menu.addItem(withTitle: "Set Claude API Key…", action: #selector(setAPIKey), keyEquivalent: "")
+        menu.addItem(.separator())
         showItem = menu.addItem(withTitle: "Hide Widget", action: #selector(toggleShown), keyEquivalent: "")
         floatItem = menu.addItem(withTitle: "Float Above Windows", action: #selector(toggleFloat), keyEquivalent: "")
         menu.addItem(withTitle: "Reset Position", action: #selector(resetPosition), keyEquivalent: "")
@@ -124,7 +149,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: "Show Data Folder", action: #selector(openData), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Week Widget", action: #selector(quit), keyEquivalent: "q")
-        menu.items.forEach { $0.target = self }
+        menu.items.filter { $0.action != nil }.forEach { $0.target = self }
         statusItem.menu = menu
         updateMenuState()
     }
@@ -134,6 +159,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         loginItem?.state = SMAppService.mainApp.status == .enabled ? .on : .off
         showItem?.title = window.isVisible ? "Hide Widget" : "Show Widget"
     }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        if let next = store.data.nextCheckIn {
+            nextCheckInItem.title = "Next check-in: \(next.formatted(date: .omitted, time: .shortened))"
+        }
+        updateMenuState()
+    }
+
+    @objc private func checkInNow() { checkIns.show() }
+
+    @objc private func setAPIKey() { APIKeyPrompt.run() }
 
     @objc private func toggleShown() {
         if window.isVisible { window.orderOut(nil) } else { window.orderFront(nil) }
@@ -181,9 +217,10 @@ enum Main {
         if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
             let store = Store()
             let focus = FocusTimer(store: store)
+            let checkIns = CheckInManager(store: store, focus: focus)
             for tab in Tab.allCases {
                 let view = RootView.content(tab).frame(width: 348).padding(16)
-                    .environmentObject(store).environmentObject(focus)
+                    .environmentObject(store).environmentObject(focus).environmentObject(checkIns)
                     .background(Color(nsColor: .windowBackgroundColor))
                 let r = ImageRenderer(content: view)
                 r.scale = 2
