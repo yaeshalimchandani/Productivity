@@ -95,6 +95,14 @@ final class CalendarService {
         timer = t
     }
 
+    /// True while a timed, busy Calendar event is happening.
+    func busyNow() -> Bool {
+        guard granted else { return false }
+        let now = Date()
+        return ek.events(matching: ek.predicateForEvents(withStart: now.addingTimeInterval(-60), end: now.addingTimeInterval(60), calendars: nil))
+            .contains { !$0.isAllDay && $0.availability != .free && $0.startDate <= now && $0.endDate > now }
+    }
+
     func refresh() {
         guard granted else { return }
         var result = store.meetingSeconds
@@ -138,6 +146,12 @@ final class FocusTimer: ObservableObject {
     @Published private(set) var blocksDone = 0
     /// Tasks dragged onto the timer for this session.
     @Published private(set) var focusTaskIDs: [UUID] = []
+    /// One sentence about what this session should finish. Asked about when the session ends.
+    @Published var goal = ""
+    struct GoalCheck: Equatable { var goal: String; var minutes: Int }
+    @Published var pendingGoalCheck: GoalCheck?
+    private var sessionGoal = ""
+    private var sessionSeconds: TimeInterval = 0
 
     @Published var focusLength: Int {
         didSet { UserDefaults.standard.set(focusLength, forKey: "focusLength") }
@@ -149,12 +163,71 @@ final class FocusTimer: ObservableObject {
     private unowned let store: Store
     private var endDate: Date?
     private var ticker: Timer?
+    private var saver: AnyCancellable?
 
     init(store: Store) {
         self.store = store
         let d = UserDefaults.standard
         focusLength = d.integer(forKey: "focusLength") > 0 ? d.integer(forKey: "focusLength") : 25
         breakLength = d.integer(forKey: "breakLength") > 0 ? d.integer(forKey: "breakLength") : 5
+        restore()
+        // Save the session on every change, so even a hard quit loses at most a second.
+        saver = objectWillChange
+            .debounce(for: .milliseconds(300), scheduler: DispatchQueue.main)
+            .sink { [weak self] _ in MainActor.assumeIsolated { self?.persist() } }
+    }
+
+    // MARK: Surviving a quit
+
+    private struct Saved: Codable {
+        var state: String          // "idle" (between blocks) or "paused"
+        var phase: String
+        var remaining: TimeInterval
+        var duration: TimeInterval
+        var blocksDone: Int
+        var tasks: [UUID]
+        var goal: String
+        var sessionGoal: String
+        var sessionSeconds: TimeInterval
+    }
+
+    private static let savedKey = "focusSession"
+
+    /// Writes the session so it can come back after the app quits. A running block is saved
+    /// as paused with the time it had left; time while the app was closed doesn't count.
+    func persist() {
+        let d = UserDefaults.standard
+        guard state != .idle || blocksDone > 0 || !focusTaskIDs.isEmpty || !goal.isEmpty else {
+            d.removeObject(forKey: Self.savedKey)
+            return
+        }
+        refreshRemaining()
+        let saved = Saved(state: state == .idle ? "idle" : "paused", phase: phase == .focus ? "focus" : "rest",
+                          remaining: remaining, duration: duration, blocksDone: blocksDone, tasks: focusTaskIDs,
+                          goal: goal, sessionGoal: sessionGoal, sessionSeconds: sessionSeconds)
+        if let data = try? JSONEncoder().encode(saved) { d.set(data, forKey: Self.savedKey) }
+    }
+
+    private func restore() {
+        guard let data = UserDefaults.standard.data(forKey: Self.savedKey),
+              let s = try? JSONDecoder().decode(Saved.self, from: data) else { return }
+        blocksDone = s.blocksDone
+        focusTaskIDs = s.tasks.filter { store.task($0) != nil }
+        goal = s.goal
+        sessionGoal = s.sessionGoal
+        sessionSeconds = s.sessionSeconds
+        if s.state == "paused", s.remaining > 0, s.duration > 0 {
+            phase = s.phase == "rest" ? .rest : .focus
+            duration = s.duration
+            remaining = s.remaining
+            state = .paused
+        }
+    }
+
+    /// Called when the app is quitting: pause a running block and save everything.
+    func suspendForQuit() {
+        pause()
+        persist()
     }
 
     var progress: Double { duration > 0 ? 1 - remaining / duration : 0 }
@@ -171,7 +244,14 @@ final class FocusTimer: ObservableObject {
     // MARK: Controls
 
     /// Starts a focus block (the first of a session, or the next one after a break).
-    func start() { begin(.focus) }
+    func start() {
+        if blocksDone == 0 {
+            sessionGoal = goal.trimmingCharacters(in: .whitespacesAndNewlines)
+            sessionSeconds = 0
+            pendingGoalCheck = nil
+        }
+        begin(.focus)
+    }
 
     func pause() {
         guard state == .running else { return }
@@ -206,10 +286,24 @@ final class FocusTimer: ObservableObject {
             if phase == .focus {
                 let minutes = Int((duration - remaining) / 60)
                 if minutes >= 1 { store.addFocus(minutes: minutes, completedSession: false) }
+                sessionSeconds += duration - remaining
             }
         }
+        if !sessionGoal.isEmpty && sessionSeconds >= 60 {
+            pendingGoalCheck = GoalCheck(goal: sessionGoal, minutes: Int(sessionSeconds / 60))
+            goal = ""
+        }
+        sessionGoal = ""
+        sessionSeconds = 0
         reset()
         blocksDone = 0
+    }
+
+    /// Answer "did you finish your goal?" after a session.
+    func answerGoal(_ result: String) {
+        guard let g = pendingGoalCheck else { return }
+        store.recordFocusGoal(FocusGoal(date: Date(), goal: g.goal, minutes: g.minutes, result: result))
+        pendingGoalCheck = nil
     }
 
     // MARK: Internals
@@ -230,6 +324,7 @@ final class FocusTimer: ObservableObject {
     private func finishFocusBlock() {
         let minutes = Int((duration - remaining) / 60)
         if minutes >= 1 { store.addFocus(minutes: minutes, completedSession: true) }
+        sessionSeconds += duration - remaining
         blocksDone += 1
     }
 

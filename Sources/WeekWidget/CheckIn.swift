@@ -32,6 +32,7 @@ final class CheckInManager: ObservableObject {
 
     private unowned let store: Store
     private unowned let focus: FocusTimer
+    private unowned let modes: ModeManager
     private let ai = CheckInAI()
     private let launchedAt = Date()
     private var window: NSWindow?
@@ -41,6 +42,8 @@ final class CheckInManager: ObservableObject {
     private var blurView: NSVisualEffectView?
     private var coverWindows: [NSWindow] = []
     private var resetTimer: Timer?
+    /// Set by the app: true while a Calendar event is happening.
+    var inMeeting: () -> Bool = { false }
 
     static let defaultMinutes = 60
     static let ratings = ["Not very productive", "Not productive", "Somewhat productive", "Productive", "Very productive"]
@@ -50,9 +53,10 @@ final class CheckInManager: ObservableObject {
 
     var needsReset: Bool { (rating ?? 5) <= Self.resetThreshold }
 
-    init(store: Store, focus: FocusTimer) {
+    init(store: Store, focus: FocusTimer, modes: ModeManager) {
         self.store = store
         self.focus = focus
+        self.modes = modes
     }
 
     func start() {
@@ -77,7 +81,9 @@ final class CheckInManager: ObservableObject {
     var since: Date { store.data.lastCheckIn ?? launchedAt }
 
     private func checkDue() {
-        guard !isShowing, focus.state != .running, !ActivityTracker.screenLocked() else { return }
+        guard !isShowing, focus.state != .running, !modes.checkInsPaused,
+              !ActivityTracker.screenLocked() else { return }
+        if UserDefaults.standard.object(forKey: "skipDuringEvents") as? Bool ?? true, inMeeting() { return }
         let hourlyDue = (store.data.nextCheckIn ?? .distantFuture) <= Date()
         let deadlinePassed = !store.overdueTasks.isEmpty
         if hourlyDue || deadlinePassed { show() }
@@ -110,7 +116,8 @@ final class CheckInManager: ObservableObject {
         let container = NSView(frame: NSRect(origin: .zero, size: frame.size))
         let blur = Self.makeBlur(frame: container.bounds)
         blur.isHidden = true
-        let host = NSHostingView(rootView: CheckInView().environmentObject(self).environmentObject(store))
+        let host = NSHostingView(rootView: CheckInView().environmentObject(self).environmentObject(store)
+            .environmentObject(modes))
         host.frame = container.bounds
         host.autoresizingMask = [.width, .height]
         container.addSubview(blur)
@@ -250,10 +257,13 @@ final class CheckInManager: ObservableObject {
     var panelTasks: [TaskItem] {
         let recent = Set(store.tasksCompleted(since: since).map(\.id))
         let overdue = Set(overdueAtOpen)
-        return store.data.tasks
-            .filter { !overdue.contains($0.id) && ($0.completed == nil || recent.contains($0.id)) }
-            .sorted(by: Store.taskOrder)
+        return Store.grouped(store.data.tasks
+            .filter { !overdue.contains($0.id) && ($0.completed == nil || recent.contains($0.id)) })
     }
+
+    /// The current mode's tasks, and everything else (shown folded).
+    var panelSplit: (match: [TaskItem], other: [TaskItem]) { Store.modeFirst(panelTasks, modes.active) }
+    var activeMode: Mode? { modes.active }
 
     var windowSummary: String {
         var byCat: [AppCategory: Double] = [:]
@@ -293,7 +303,8 @@ final class CheckInManager: ObservableObject {
             if !isTest {
                 store.recordCheckIn(CheckInRecord(date: now, note: recordNote, changes: changes,
                                                   nextMinutes: decision.minutes, message: decision.message,
-                                                  source: decision.source, rating: rating))
+                                                  source: decision.source, rating: rating,
+                                                  mode: modes.active?.rawValue))
             }
             let notes = [isTest ? "Test only: your check-in schedule wasn't changed." : nil, outcome.problem]
                 .compactMap { $0 }
@@ -348,6 +359,7 @@ final class CheckInManager: ObservableObject {
         lines.append("Current time: \(now.formatted(date: .abbreviated, time: .shortened))")
         lines.append("Triggered by: \(overdueAtOpen.isEmpty ? "the regular check-in schedule" : "a missed deadline")")
         lines.append("Minutes since the last check-in: \(mins)")
+        lines.append("Current mode: \(modes.active?.title ?? "none")")
         if let r = rating {
             lines.append("User's own rating of this stretch: \(r)/5 (\(Self.ratings[r - 1]))\(needsReset ? "; they now take a 2-minute screen-free reset" : "")")
         }
@@ -448,12 +460,22 @@ struct CheckInView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 8) {
-                    SectionTitle(text: manager.overdueAtOpen.isEmpty ? "Update your tasks" : "Other tasks")
+                    let split = manager.panelSplit
+                    SectionTitle(text: (manager.overdueAtOpen.isEmpty ? "Update your tasks" : "Other tasks")
+                                 + (split.other.isEmpty ? "" : manager.activeMode.map { " · \($0.title)" } ?? ""))
                     if manager.panelTasks.isEmpty {
                         Text("No other open tasks.").foregroundStyle(.secondary)
                     }
-                    ForEach(manager.panelTasks) { task in
+                    ForEach(split.match) { task in
                         TaskRow(task: task, onToggle: { manager.toggle(task) }, showDelete: false)
+                    }
+                    if !split.other.isEmpty {
+                        DisclosureGroup("\(split.other.count) task\(split.other.count == 1 ? "" : "s") from other modes") {
+                            ForEach(split.other) { task in
+                                TaskRow(task: task, onToggle: { manager.toggle(task) }, showDelete: false)
+                            }
+                        }
+                        .font(.callout)
                     }
                     AddTaskRow()
                 }
@@ -637,21 +659,35 @@ final class CheckInAI: Sendable {
     ]
 
     func decide(report: String) async -> Outcome {
+        let r = await structured(system: Self.system, user: report, schema: Self.schema)
+        guard let json = r.json else {
+            return Outcome(problem: (r.problem ?? "Claude couldn't be used") + ", so a simple rule picked the time.")
+        }
+        guard let minutes = json["next_check_in_minutes"] as? Int, [30, 60, 90].contains(minutes),
+              let message = json["message"] as? String, !message.isEmpty else {
+            return Outcome(problem: "Claude's reply couldn't be read, so a simple rule picked the time.")
+        }
+        return Outcome(decision: CheckInDecision(minutes: minutes, message: message, source: "ai"))
+    }
+
+    /// One request with a JSON-schema answer. Returns the parsed object, or a short reason it failed.
+    func structured(system: String, user: String, schema: [String: Any],
+                    effort: String = "low") async -> (json: [String: Any]?, problem: String?) {
         guard let (header, value) = Self.credential() else {
-            return Outcome(problem: "AI follow-ups are off. Add a Claude API key from the menu bar icon to turn them on.")
+            return (nil, "AI is off (add a Claude API key in Settings)")
         }
         let body: [String: Any] = [
             "model": Self.model,
             "max_tokens": 16000,
             "fallbacks": "default",
             "output_config": [
-                "effort": "low",
-                "format": ["type": "json_schema", "schema": Self.schema],
+                "effort": effort,
+                "format": ["type": "json_schema", "schema": schema],
             ],
-            "system": Self.system,
-            "messages": [["role": "user", "content": report]],
+            "system": system,
+            "messages": [["role": "user", "content": user]],
         ]
-        var req = URLRequest(url: Self.endpoint, timeoutInterval: 60)
+        var req = URLRequest(url: Self.endpoint, timeoutInterval: 90)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "content-type")
         req.setValue("2026-10-21", forHTTPHeaderField: "anthropic-version")
@@ -665,23 +701,19 @@ final class CheckInAI: Sendable {
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             guard status == 200 else {
                 let msg = ((obj["error"] as? [String: Any])?["message"] as? String) ?? "HTTP \(status)"
-                return Outcome(problem: "Claude couldn't be reached (\(msg)), so a simple rule picked the time.")
+                return (nil, "Claude couldn't be reached (\(msg))")
             }
-            if obj["stop_reason"] as? String == "refusal" {
-                return Outcome(problem: "Claude declined this one, so a simple rule picked the time.")
-            }
+            if obj["stop_reason"] as? String == "refusal" { return (nil, "Claude declined this one") }
             let text = (obj["content"] as? [[String: Any]] ?? [])
                 .filter { $0["type"] as? String == "text" }
                 .compactMap { $0["text"] as? String }
                 .joined()
-            guard let json = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any],
-                  let minutes = json["next_check_in_minutes"] as? Int, [30, 60, 90].contains(minutes),
-                  let message = json["message"] as? String, !message.isEmpty else {
-                return Outcome(problem: "Claude's reply couldn't be read, so a simple rule picked the time.")
+            guard let json = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] else {
+                return (nil, "Claude's reply couldn't be read")
             }
-            return Outcome(decision: CheckInDecision(minutes: minutes, message: message, source: "ai"))
+            return (json, nil)
         } catch {
-            return Outcome(problem: "Claude couldn't be reached (\(error.localizedDescription)), so a simple rule picked the time.")
+            return (nil, "Claude couldn't be reached (\(error.localizedDescription))")
         }
     }
 

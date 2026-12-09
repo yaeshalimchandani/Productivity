@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import ServiceManagement
 import SwiftUI
 
@@ -22,12 +23,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     lazy var tracker = ActivityTracker(store: store)
     lazy var calendar = CalendarService(store: store)
     lazy var focus = FocusTimer(store: store)
-    lazy var checkIns = CheckInManager(store: store, focus: focus)
+    let modes = ModeManager()
+    lazy var checkIns = CheckInManager(store: store, focus: focus, modes: modes)
     lazy var reminders = Reminders(store: store, focus: focus)
+    lazy var reviewer = WeeklyReviewer(store: store)
+    private var hotKey: HotKey?
+    private var bag = Set<AnyCancellable>()
+    private var lastMode: Mode?
+    private var statusTimer: Timer?
+    private var compactItem: NSMenuItem!
 
     private var window: WidgetWindow!
     private var statusItem: NSStatusItem!
-    private let size = NSSize(width: 380, height: 600)
+    private let size = NSSize(width: 392, height: 600)
     private let frameName = "WeekWidgetFrame"
     private var floatItem: NSMenuItem!
     private var loginItem: NSMenuItem!
@@ -40,11 +48,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        handleQuitSignals()
         buildWindow()
         buildStatusItem()
         tracker.start()
+        modes.start()
+        checkIns.inMeeting = { [weak self] in self?.calendar.busyNow() ?? false }
         checkIns.start()
         reminders.start()
+        reviewer.start()
+        hotKey = HotKey { [weak self] in
+            MainActor.assumeIsolated { self?.quickAdd() }
+        }
+
+        // Leaving Gym mode asks what you trained.
+        lastMode = modes.active
+        modes.$active
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] new in
+                guard let self else { return }
+                if self.lastMode == .gym && new != .gym { GymLogPanel.show(store: self.store) }
+                self.lastMode = new
+            }
+            .store(in: &bag)
+
+        // Appearance changes from Settings.
+        applyAppearance()
+        NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.applyAppearance() }
+            .store(in: &bag)
+
+        let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateStatusTitle() }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        statusTimer = t
         Task { await calendar.start() }
 
         // First launch: start automatically at login so the widget is always there.
@@ -56,8 +95,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        focus.stop()
+        focus.suspendForQuit() // keep the session, paused, for next launch
         store.saveNow()
+    }
+
+    /// Quit signals (from `pkill`, logout, or a reinstall) go through the normal quit path,
+    /// so the focus session and data are saved instead of lost.
+    private var signalSources: [DispatchSourceSignal] = []
+
+    private func handleQuitSignals() {
+        for sig in [SIGTERM, SIGINT, SIGHUP] {
+            signal(sig, SIG_IGN)
+            let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            src.setEventHandler { NSApp.terminate(nil) }
+            src.resume()
+            signalSources.append(src)
+        }
     }
 
     // MARK: Window
@@ -82,7 +135,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let root = RootView(onHeightChange: { [weak self] h in
             DispatchQueue.main.async { self?.fitHeight(h) }
         })
-        .environmentObject(store).environmentObject(focus).environmentObject(checkIns)
+        .environmentObject(store).environmentObject(focus).environmentObject(checkIns).environmentObject(modes)
+        .environmentObject(reviewer)
         let host = NSHostingView(rootView: root)
         host.frame = fx.bounds
         host.autoresizingMask = [.width, .height]
@@ -111,6 +165,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         window.setFrameOrigin(NSPoint(x: screen.maxX - size.width - 24, y: screen.maxY - size.height - 24))
     }
 
+    private var appliedAppearance: String?
+
+    private func applyAppearance() {
+        let raw = UserDefaults.standard.string(forKey: "appearance") ?? AppearanceChoice.system.rawValue
+        guard raw != appliedAppearance else { return }
+        appliedAppearance = raw
+        window?.appearance = (AppearanceChoice(rawValue: raw) ?? .system).nsAppearance
+    }
+
+    private var shownStatus = ""
+
+    /// Menu bar: the focus countdown, or time left in a scheduled mode.
+    private func updateStatusTitle() {
+        guard let button = statusItem?.button else { return }
+        var symbol = "chart.bar.xaxis"
+        var title = ""
+        if UserDefaults.standard.object(forKey: "menuBarTimer") as? Bool ?? true {
+            if focus.state != .idle {
+                let s = Int(focus.remaining.rounded(.up))
+                symbol = focus.phase == .rest ? "cup.and.saucer.fill" : "timer"
+                title = String(format: " %d:%02d", s / 60, s % 60) + (focus.state == .paused ? " ⏸" : "")
+            } else if let m = modes.active, let end = modes.scheduleEnds {
+                symbol = m.symbol
+                title = " " + Fmt.duration(max(60, end.timeIntervalSinceNow))
+            } else if let m = modes.active {
+                symbol = m.symbol
+            }
+        }
+        let key = symbol + title
+        guard key != shownStatus else { return }
+        shownStatus = key
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Week Widget")
+        button.imagePosition = .imageLeading
+        button.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        button.title = title
+    }
+
+    private func quickAdd() { QuickAdd.show(store: store, modes: modes) }
+
     private func applyLevel() {
         // Pinned: sits on the desktop just above the icons, behind normal windows.
         window.level = floating ? .floating
@@ -131,7 +224,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: Menu bar
 
     private func buildStatusItem() {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.image = NSImage(systemSymbolName: "chart.bar.xaxis", accessibilityDescription: "Week Widget")
 
         let menu = NSMenu()
@@ -139,10 +232,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         nextCheckInItem = menu.addItem(withTitle: "Next check-in", action: nil, keyEquivalent: "")
         nextCheckInItem.isEnabled = false
         menu.addItem(withTitle: "Check In Now", action: #selector(checkInNow), keyEquivalent: "")
+        let qa = menu.addItem(withTitle: "Quick Add Task", action: #selector(quickAddAction), keyEquivalent: "t")
+        qa.keyEquivalentModifierMask = [.command, .option]
         menu.addItem(withTitle: "Set Claude API Key…", action: #selector(setAPIKey), keyEquivalent: "")
         menu.addItem(.separator())
         showItem = menu.addItem(withTitle: "Hide Widget", action: #selector(toggleShown), keyEquivalent: "")
         floatItem = menu.addItem(withTitle: "Float Above Windows", action: #selector(toggleFloat), keyEquivalent: "")
+        compactItem = menu.addItem(withTitle: "Compact Widget", action: #selector(toggleCompact), keyEquivalent: "")
         menu.addItem(withTitle: "Reset Position", action: #selector(resetPosition), keyEquivalent: "")
         menu.addItem(.separator())
         loginItem = menu.addItem(withTitle: "Open at Login", action: #selector(toggleLogin), keyEquivalent: "")
@@ -156,18 +252,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func updateMenuState() {
         floatItem?.state = floating ? .on : .off
+        compactItem?.state = UserDefaults.standard.bool(forKey: "compact") ? .on : .off
         loginItem?.state = SMAppService.mainApp.status == .enabled ? .on : .off
         showItem?.title = window.isVisible ? "Hide Widget" : "Show Widget"
     }
 
     func menuWillOpen(_ menu: NSMenu) {
-        if let next = store.data.nextCheckIn {
+        if let m = modes.active, modes.checkInsPaused {
+            nextCheckInItem.title = "Check-ins paused: \(m.title) mode"
+        } else if let next = store.data.nextCheckIn {
             nextCheckInItem.title = "Next check-in: \(next.formatted(date: .omitted, time: .shortened))"
         }
         updateMenuState()
     }
 
     @objc private func checkInNow() { checkIns.show() }
+
+    @objc private func quickAddAction() { quickAdd() }
+
+    @objc private func toggleCompact() {
+        UserDefaults.standard.set(!UserDefaults.standard.bool(forKey: "compact"), forKey: "compact")
+        updateMenuState()
+    }
 
     @objc private func setAPIKey() { APIKeyPrompt.run() }
 
@@ -217,10 +323,12 @@ enum Main {
         if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
             let store = Store()
             let focus = FocusTimer(store: store)
-            let checkIns = CheckInManager(store: store, focus: focus)
+            let modes = ModeManager()
+            let checkIns = CheckInManager(store: store, focus: focus, modes: modes)
             for tab in Tab.allCases {
-                let view = RootView.content(tab).frame(width: 348).padding(16)
+                let view = RootView.content(tab).frame(width: 360).padding(16)
                     .environmentObject(store).environmentObject(focus).environmentObject(checkIns)
+                    .environmentObject(modes).environmentObject(WeeklyReviewer(store: store))
                     .background(Color(nsColor: .windowBackgroundColor))
                 let r = ImageRenderer(content: view)
                 r.scale = 2

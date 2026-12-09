@@ -4,7 +4,7 @@ import SwiftUI
 
 enum Tab: String, CaseIterable, Identifiable {
     case home = "Home", habits = "Habits", journal = "Journal", screen = "Screen", focus = "Focus"
-    case settings = "Settings"
+    case insights = "Insights", settings = "Settings"
     var id: String { rawValue }
 }
 
@@ -21,6 +21,8 @@ private struct TotalHeightKey: PreferenceKey {
 struct RootView: View {
     @EnvironmentObject var store: Store
     @AppStorage("tab") private var tab: Tab = .home
+    @AppStorage("compact") private var compact = false
+    @AppStorage("accent") private var accent: AccentChoice = .system
     @State private var contentHeight: CGFloat = 200
     /// Called with the height the widget needs, so the window can fit the open tab.
     var onHeightChange: (CGFloat) -> Void = { _ in }
@@ -33,10 +35,16 @@ struct RootView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HeaderView()
+            ModeBar()
+            if compact {
+                CompactView()
+            } else {
             Picker("", selection: $tab) {
                 ForEach(Tab.allCases) { t in
                     if t == .settings {
                         Image(systemName: "gearshape").tag(t).help("Settings")
+                    } else if t == .insights {
+                        Image(systemName: "chart.line.uptrend.xyaxis").tag(t).help("Insights")
                     } else {
                         Text(t.rawValue).tag(t)
                     }
@@ -54,9 +62,12 @@ struct RootView: View {
             }
             .frame(height: min(contentHeight, maxContentHeight))
             .scrollDisabled(contentHeight <= maxContentHeight)
+            }
         }
+        .tint(accent.color ?? .accentColor)
+        .accentColor(accent.color)
         .padding(16)
-        .frame(width: 380)
+        .frame(width: 392)
         .fixedSize(horizontal: false, vertical: true)
         .background(GeometryReader { g in
             Color.clear.preference(key: TotalHeightKey.self, value: g.size.height)
@@ -77,6 +88,7 @@ struct RootView: View {
         case .journal: JournalTab()
         case .screen: ScreenTab()
         case .focus: FocusTab()
+        case .insights: InsightsTab()
         case .settings: SettingsTab()
         }
     }
@@ -86,6 +98,7 @@ struct RootView: View {
 
 struct HeaderView: View {
     @EnvironmentObject var store: Store
+    @AppStorage("compact") private var compact = false
 
     var body: some View {
         let days = store.weekDays
@@ -119,6 +132,10 @@ struct HeaderView: View {
                     }
                     Button { store.weekOffset += 1 } label: { Image(systemName: "chevron.right") }
                         .disabled(store.weekOffset >= 0)
+                    Button { compact.toggle() } label: {
+                        Image(systemName: compact ? "rectangle.expand.vertical" : "rectangle.compress.vertical")
+                    }
+                    .help(compact ? "Show everything" : "Compact widget")
                 }
                 .buttonStyle(.borderless)
             }
@@ -193,6 +210,7 @@ struct SectionTitle: View {
 
 struct HomeTab: View {
     @EnvironmentObject var store: Store
+    @EnvironmentObject var modes: ModeManager
     @AppStorage("homeChart") private var chart: HomeChart = .habits
 
     enum HomeChart: String, CaseIterable, Identifiable {
@@ -261,14 +279,23 @@ struct HomeTab: View {
                 .frame(height: 150)
             }
 
+            NextTaskButton()
+
             VStack(alignment: .leading, spacing: 8) {
-                SectionTitle(text: "Tasks")
+                let split = Store.modeFirst(store.visibleTasks, modes.active)
+                SectionTitle(text: split.other.isEmpty ? "Tasks" : "Tasks · \(modes.active?.title ?? "")")
                 AddTaskRow()
                 if store.visibleTasks.isEmpty {
                     Text("No open tasks.").font(.caption).foregroundStyle(.secondary)
                 }
-                ForEach(store.visibleTasks) { task in
+                ForEach(split.match) { task in
                     TaskRow(task: task)
+                }
+                if !split.other.isEmpty {
+                    SectionTitle(text: "Other tasks").padding(.top, 4)
+                    ForEach(split.other) { task in
+                        TaskRow(task: task).opacity(0.75)
+                    }
                 }
             }
         }
@@ -436,6 +463,8 @@ struct HabitsTab: View {
 
             HabitGrid(month: month)
 
+            WorkoutsCard(month: month)
+
             Text("You can only check off habits for today. Right-click a habit to delete it.")
                 .font(.caption2).foregroundStyle(.tertiary)
         }
@@ -481,6 +510,7 @@ struct JournalTab: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            WeeklyReviewCard()
             ForEach(store.weekDays, id: \.self) { d in
                 DayCard(date: d)
             }
@@ -639,6 +669,7 @@ struct FocusTab: View {
         let available = store.openTasks.filter { !timer.focusTaskIDs.contains($0.id) }
 
         VStack(alignment: .leading, spacing: 14) {
+            FocusGoalCheckCard()
             // The timer is a drop zone: drag tasks onto it to focus on them.
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .top, spacing: 16) {
@@ -695,6 +726,14 @@ struct FocusTab: View {
                         }
                     }
                     .controlSize(.small)
+                }
+
+                if timer.state == .idle && !timer.betweenBlocks {
+                    TextField("Goal for this session (optional)", text: $timer.goal)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.callout)
+                } else if !timer.goal.isEmpty {
+                    Label(timer.goal, systemImage: "target").font(.caption).foregroundStyle(.secondary)
                 }
 
                 if focused.isEmpty {
@@ -810,6 +849,7 @@ struct MinutesField: View {
 struct SettingsTab: View {
     @EnvironmentObject var store: Store
     @EnvironmentObject var checkIns: CheckInManager
+    @EnvironmentObject var modes: ModeManager
     @State private var connection: String?
     @State private var testing = false
     @State private var credential = CheckInAI.credentialDescription()
@@ -819,7 +859,9 @@ struct SettingsTab: View {
         VStack(alignment: .leading, spacing: 18) {
             VStack(alignment: .leading, spacing: 8) {
                 SectionTitle(text: "Check-ins")
-                if let next = store.data.nextCheckIn {
+                if let m = modes.active, modes.checkInsPaused {
+                    Text("Check-ins paused: \(m.title) mode").font(.callout)
+                } else if let next = store.data.nextCheckIn {
                     Text("Next check-in at \(CheckInManager.time(next))").font(.callout)
                 }
                 HStack {
@@ -831,6 +873,10 @@ struct SettingsTab: View {
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+
+            ModeSettings()
+
+            MoreSettings()
 
             VStack(alignment: .leading, spacing: 8) {
                 SectionTitle(text: "Claude")

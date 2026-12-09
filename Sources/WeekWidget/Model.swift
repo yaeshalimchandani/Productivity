@@ -25,6 +25,24 @@ struct TaskItem: Codable, Identifiable, Hashable {
     var due: Date? = nil          // expected finish time
     var reminded: Bool? = nil     // 1-hour reminder already sent
     var reschedules: Int? = nil   // times the deadline was moved at a check-in
+    var mode: String? = nil       // Mode raw value this task belongs to (School, Work…)
+    var parentID: UUID? = nil     // set on the steps of a bigger task
+}
+
+/// A focus session's one-sentence goal and whether you reached it.
+struct FocusGoal: Codable, Hashable {
+    var date: Date
+    var goal: String
+    var minutes: Int
+    var result: String // "yes", "partly", "no"
+}
+
+/// Claude's (or the built-in) recap of one week, keyed by the week's Monday.
+struct WeeklyReview: Codable, Hashable {
+    var created: Date
+    var text: String
+    var suggestion: String
+    var source: String // "ai" or "rule"
 }
 
 /// One answered check-in, kept so the AI can follow up on what you said last time.
@@ -37,6 +55,7 @@ struct CheckInRecord: Codable, Hashable {
     var source: String // "ai" or "rule"
     /// How productive you said the window was, 1 (not very) to 5 (very).
     var rating: Int? = nil
+    var mode: String? = nil
 }
 
 struct Habit: Codable, Identifiable, Hashable {
@@ -58,6 +77,9 @@ struct AppData: Codable {
     var lastCheckIn: Date? = nil
     var windowUsage: [String: Double] = [:]          // app -> seconds since last check-in
     var checkIns: [CheckInRecord] = []
+    var workouts: [String: [String]] = [:]           // day -> workout types
+    var focusGoals: [FocusGoal] = []
+    var weeklyReviews: [String: WeeklyReview] = [:]  // Monday's day key -> review
 }
 
 extension AppData {
@@ -77,6 +99,9 @@ extension AppData {
         lastCheckIn = try c.decodeIfPresent(Date.self, forKey: .lastCheckIn)
         windowUsage = try c.decodeIfPresent([String: Double].self, forKey: .windowUsage) ?? [:]
         checkIns = try c.decodeIfPresent([CheckInRecord].self, forKey: .checkIns) ?? []
+        workouts = try c.decodeIfPresent([String: [String]].self, forKey: .workouts) ?? [:]
+        focusGoals = try c.decodeIfPresent([FocusGoal].self, forKey: .focusGoals) ?? []
+        weeklyReviews = try c.decodeIfPresent([String: WeeklyReview].self, forKey: .weeklyReviews) ?? [:]
     }
 }
 

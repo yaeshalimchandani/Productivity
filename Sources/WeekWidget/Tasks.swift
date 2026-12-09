@@ -11,7 +11,6 @@ final class Reminders {
     private unowned let store: Store
     private unowned let focus: FocusTimer
     private var timer: Timer?
-    private var authorized = false
 
     init(store: Store, focus: FocusTimer) {
         self.store = store
@@ -19,10 +18,7 @@ final class Reminders {
     }
 
     func start() {
-        Task {
-            authorized = (try? await UNUserNotificationCenter.current()
-                .requestAuthorization(options: [.alert, .sound])) ?? false
-        }
+        Notify.requestAccess()
         let t = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.check() }
         }
@@ -47,18 +43,7 @@ final class Reminders {
         }
     }
 
-    private func post(title: String, body: String) {
-        guard authorized else {
-            Toast.show(title: title, body: body)
-            return
-        }
-        let content = UNMutableNotificationContent()
-        content.title = title
-        content.body = body
-        content.sound = .default
-        UNUserNotificationCenter.current()
-            .add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
-    }
+    private func post(title: String, body: String) { Notify.post(title: title, body: body) }
 }
 
 /// Fallback when notifications aren't allowed: a small banner in the top-right corner.
@@ -189,24 +174,35 @@ struct DeadlineButton: View {
 /// Title field plus a required finish time.
 struct AddTaskRow: View {
     @EnvironmentObject var store: Store
+    @EnvironmentObject var modes: ModeManager
     @State private var title = ""
     @State private var due = Fmt.defaultDue()
+    /// nil until you pick one: new tasks take the current mode.
+    @State private var picked: String??
 
     var body: some View {
-        HStack(spacing: 8) {
-            TextField("Add a task", text: $title)
-                .textFieldStyle(.roundedBorder)
-                .onSubmit(add)
-            DeadlineButton(date: due) { due = $0 }
-                .fixedSize()
-            Button("Add", action: add)
-                .disabled(title.trimmingCharacters(in: .whitespaces).isEmpty)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                TextField("Add a task", text: $title)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(maxWidth: .infinity)
+                    .onSubmit(add)
+                Button("Add", action: add)
+                    .disabled(title.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+            HStack(spacing: 12) {
+                DeadlineButton(date: due) { due = $0 }
+                    .fixedSize()
+                ModeTagMenu(selection: Binding(get: { picked ?? modes.active?.rawValue }, set: { picked = .some($0) }))
+            }
+            .padding(.leading, 4)
         }
     }
 
     private func add() {
         guard !title.trimmingCharacters(in: .whitespaces).isEmpty else { return }
-        store.addTask(title, due: max(due, Date().addingTimeInterval(60)))
+        let mode = (picked ?? modes.active?.rawValue).flatMap(Mode.init)
+        store.addTask(title, due: max(due, Date().addingTimeInterval(60)), mode: mode)
         title = ""
         due = Fmt.defaultDue()
     }
@@ -231,8 +227,11 @@ struct TaskRow: View {
     let task: TaskItem
     var onToggle: (() -> Void)? = nil
     var showDelete = true
+    @State private var planning = false
 
     var body: some View {
+        let mode = task.mode.flatMap(Mode.init)
+        let steps = store.steps(of: task.id)
         HStack(alignment: .top, spacing: 8) {
             Button { onToggle?() ?? store.toggleTask(task.id) } label: {
                 Image(systemName: task.completed == nil ? "circle" : "checkmark.circle.fill")
@@ -244,7 +243,17 @@ struct TaskRow: View {
                     .strikethrough(task.completed != nil)
                     .foregroundStyle(task.completed == nil ? .primary : .secondary)
                 if task.completed == nil {
-                    DeadlineButton(date: task.due) { store.setDue(task.id, $0) }
+                    HStack(spacing: 8) {
+                        DeadlineButton(date: task.due) { store.setDue(task.id, $0) }
+                        if let mode, task.parentID == nil {
+                            Image(systemName: mode.symbol).font(.caption2).foregroundStyle(mode.color)
+                                .help(mode.title)
+                        }
+                        if !steps.isEmpty {
+                            Text("\(steps.filter { $0.completed != nil }.count)/\(steps.count) steps")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
                 }
             }
             Spacer()
@@ -256,5 +265,23 @@ struct TaskRow: View {
             }
         }
         .font(.callout)
+        .padding(.leading, task.parentID == nil ? 0 : 22)
+        .contentShape(Rectangle())
+        .contextMenu {
+            if task.parentID == nil && task.completed == nil {
+                Button("Break into steps…") { planning = true }
+                Menu("Mode") {
+                    ForEach(Mode.allCases) { m in
+                        Button { store.setMode(task.id, m) } label: { Label(m.title, systemImage: m.symbol) }
+                    }
+                    Divider()
+                    Button("No mode") { store.setMode(task.id, nil) }
+                }
+            }
+            Button("Delete", role: .destructive) { store.deleteTask(task.id) }
+        }
+        .popover(isPresented: $planning, arrowEdge: .trailing) {
+            StepsPlanner(task: task) { planning = false }
+        }
     }
 }

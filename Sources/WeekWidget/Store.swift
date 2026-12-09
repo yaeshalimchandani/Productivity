@@ -106,15 +106,51 @@ final class Store: ObservableObject {
 
     // MARK: Tasks
 
-    func addTask(_ title: String, due: Date?) {
+    @discardableResult
+    func addTask(_ title: String, due: Date?, mode: Mode? = nil, parent: UUID? = nil) -> UUID? {
         let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty else { return }
+        guard !t.isEmpty else { return nil }
         var item = TaskItem(title: t, created: Day.key(Date()), createdAt: Date())
         item.due = due
+        item.mode = mode?.rawValue
+        item.parentID = parent
         // Created less than an hour before it's due: no point sending a reminder.
         item.reminded = due.map { $0.addingTimeInterval(-3600) <= Date() }
         data.tasks.append(item)
         scheduleSave()
+        return item.id
+    }
+
+    func setMode(_ id: UUID, _ mode: Mode?) {
+        guard let i = data.tasks.firstIndex(where: { $0.id == id }) else { return }
+        data.tasks[i].mode = mode?.rawValue
+        // Steps follow their parent.
+        for j in data.tasks.indices where data.tasks[j].parentID == id { data.tasks[j].mode = mode?.rawValue }
+        scheduleSave()
+    }
+
+    func steps(of id: UUID) -> [TaskItem] {
+        data.tasks.filter { $0.parentID == id }.sorted(by: Self.taskOrder)
+    }
+
+    /// Orders tasks so each task's steps sit right under it.
+    static func grouped(_ tasks: [TaskItem]) -> [TaskItem] {
+        let ids = Set(tasks.map(\.id))
+        let tops = tasks.filter { $0.parentID == nil || !ids.contains($0.parentID!) }.sorted(by: taskOrder)
+        var out: [TaskItem] = []
+        for t in tops {
+            out.append(t)
+            out += tasks.filter { $0.parentID == t.id }.sorted(by: taskOrder)
+        }
+        return out
+    }
+
+    /// Tasks for the current mode first (untagged tasks count as any mode), then the rest.
+    static func modeFirst(_ tasks: [TaskItem], _ mode: Mode?) -> (match: [TaskItem], other: [TaskItem]) {
+        guard let mode else { return (grouped(tasks), []) }
+        let g = grouped(tasks)
+        let match = g.filter { $0.mode == mode.rawValue }
+        return match.isEmpty ? (g, []) : (match, g.filter { $0.mode != mode.rawValue })
     }
 
     func setDue(_ id: UUID, _ date: Date, rescheduled: Bool = false) {
@@ -145,15 +181,14 @@ final class Store: ObservableObject {
     }
 
     func deleteTask(_ id: UUID) {
-        data.tasks.removeAll { $0.id == id }
+        data.tasks.removeAll { $0.id == id || $0.parentID == id }
         scheduleSave()
     }
 
     /// Open tasks, plus anything finished today so you can see it get ticked off.
     var visibleTasks: [TaskItem] {
         let today = Day.key(Date())
-        return data.tasks.filter { $0.completed == nil || $0.completed == today }
-            .sorted(by: Self.taskOrder)
+        return Self.grouped(data.tasks.filter { $0.completed == nil || $0.completed == today })
     }
 
     /// Open tasks first, soonest deadline first (no deadline last), then finished ones.
@@ -295,6 +330,33 @@ final class Store: ObservableObject {
         data.lastCheckIn = r.date
         data.nextCheckIn = r.date.addingTimeInterval(TimeInterval(r.nextMinutes * 60))
         data.windowUsage = [:]
+        saveNow()
+    }
+
+    // MARK: Workouts and focus goals
+
+    static let workoutTypes = ["Push", "Pull", "Legs", "Upper", "Full body", "Cardio", "Sport", "Stretch"]
+
+    func logWorkout(_ types: [String], on key: String = Day.key(Date())) {
+        guard !types.isEmpty else { return }
+        data.workouts[key] = Array(Set((data.workouts[key] ?? []) + types)).sorted()
+        scheduleSave()
+    }
+
+    func workouts(_ key: String) -> [String] { data.workouts[key] ?? [] }
+
+    func recordFocusGoal(_ g: FocusGoal) {
+        data.focusGoals.append(g)
+        if data.focusGoals.count > 500 { data.focusGoals.removeFirst(data.focusGoals.count - 500) }
+        scheduleSave()
+    }
+
+    // MARK: Weekly reviews
+
+    func review(weekStart: Date) -> WeeklyReview? { data.weeklyReviews[Day.key(weekStart)] }
+
+    func setReview(_ r: WeeklyReview, weekStart: Date) {
+        data.weeklyReviews[Day.key(weekStart)] = r
         saveNow()
     }
 
